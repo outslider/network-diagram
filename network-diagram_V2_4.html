@@ -3070,33 +3070,83 @@ function scheduleAutosave(){
   clearTimeout(_asT);
   _asT = setTimeout(() => { saveAutosave(); commitHistory(); }, 700);
 }
-function saveAutosave(){
-  if (!_ls) return;
-  if (!state.devices.length && !state.links.length && !state.notes.length) return; // 空の状態で上書きしない
-  try {
-    localStorage.setItem(AS_KEY, JSON.stringify({ ts: Date.now(), projectName: state.projectName,
-      devices: state.devices, links: state.links, notes: state.notes, l3SegPos: state.l3SegPos, arp: state.arp, voiceSpec: state.voiceSpec }));
-    const s = $('#asStatus');
-    if (s) s.textContent = '自動保存 ' + new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
-  } catch {}
+// 保存先は IndexedDB(容量上限が大きい)。使えない環境のみ localStorage(約5MBで満杯になる)
+const IDB_NAME = 'cfgnet', IDB_STORE = 'kv';
+let _idbP = null;
+function idbOpen(){
+  if (_idbP) return _idbP;
+  _idbP = new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('no indexedDB'));
+    const rq = indexedDB.open(IDB_NAME, 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore(IDB_STORE);
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
+  }).catch(e => { _idbP = Promise.reject(e); _idbP.catch(() => {}); throw e; });
+  return _idbP;
 }
-function tryRestoreAutosave(){
-  if (!_ls) return false;
-  try {
-    const raw = localStorage.getItem(AS_KEY);
-    if (!raw) return false;
-    const j = JSON.parse(raw);
-    if (!j.devices || !j.devices.length) return false;
-    state.devices = j.devices; state.links = j.links || [];
-    state.notes = (j.notes || []).map(n => ({ view: 'logical', ...n }));
-    state.l3SegPos = j.l3SegPos || {};
-    state.arp = j.arp || state.arp || {};
-    if (j.voiceSpec != null) state.voiceSpec = j.voiceSpec;
-    state.projectName = j.projectName || '';
-    normalizeState();
-    toast('前回の編集状態を復元しました(' + new Date(j.ts).toLocaleString('ja-JP') + ')');
-    return true;
-  } catch { return false; }
+function idbReq(mode, fn){
+  return idbOpen().then(db => new Promise((res, rej) => {
+    const tx = db.transaction(IDB_STORE, mode);
+    const rq = fn(tx.objectStore(IDB_STORE));
+    tx.oncomplete = () => res(rq.result);
+    tx.onerror = tx.onabort = () => rej(tx.error || rq.error);
+  }));
+}
+const idbGet = k => idbReq('readonly', st => st.get(k));
+const idbPut = (k, v) => idbReq('readwrite', st => st.put(v, k));
+const idbDel = k => idbReq('readwrite', st => st.delete(k));
+
+let _asReady = false;      // 起動時の復元が終わるまで保存しない(古い内容での上書き防止)
+let _asFailNotified = false;
+function setAsStatus(ok, msg){
+  const s = $('#asStatus');
+  if (!s) return;
+  s.textContent = msg;
+  s.style.color = ok ? 'var(--txt-dim)' : '#FF8A80';
+  s.title = ok ? '' : '自動保存できていません。JSON保存でデータを保存してください';
+}
+function saveAutosave(){
+  if (!_asReady) return;
+  if (!state.devices.length && !state.links.length && !state.notes.length) return; // 空の状態で上書きしない
+  const payload = JSON.stringify({ ts: Date.now(), projectName: state.projectName,
+    devices: state.devices, links: state.links, notes: state.notes, l3SegPos: state.l3SegPos, arp: state.arp, voiceSpec: state.voiceSpec });
+  const okMsg = () => '自動保存 ' + new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+  const fail = (e) => {
+    setAsStatus(false, '⚠ 自動保存失敗');
+    if (!_asFailNotified){
+      _asFailNotified = true;
+      toast('自動保存に失敗しました(' + ((e && e.name) || 'error') + ')。開き直すと直近の変更が失われるため、JSON保存してください');
+    }
+  };
+  const saveLs = () => {
+    if (!_ls) return fail();
+    try { localStorage.setItem(AS_KEY, payload); setAsStatus(true, okMsg()); _asFailNotified = false; }
+    catch (e) { fail(e); }
+  };
+  idbPut(AS_KEY, payload).then(() => {
+    setAsStatus(true, okMsg()); _asFailNotified = false;
+    if (_ls){ try { localStorage.removeItem(AS_KEY); } catch {} } // 古いlocalStorage版が復元されないように
+  }, saveLs);
+}
+function applyAutosave(j){
+  state.devices = j.devices; state.links = j.links || [];
+  state.notes = (j.notes || []).map(n => ({ view: 'logical', ...n }));
+  state.l3SegPos = j.l3SegPos || {};
+  state.arp = j.arp || state.arp || {};
+  if (j.voiceSpec != null) state.voiceSpec = j.voiceSpec;
+  state.projectName = j.projectName || '';
+  normalizeState();
+  toast('前回の編集状態を復元しました(' + new Date(j.ts).toLocaleString('ja-JP') + ')');
+}
+async function tryRestoreAutosave(){
+  const parse = raw => { try { const j = raw && JSON.parse(raw); return j && j.devices && j.devices.length ? j : null; } catch { return null; } };
+  let a = null, b = null;
+  try { a = parse(await idbGet(AS_KEY)); } catch {}
+  if (_ls){ try { b = parse(localStorage.getItem(AS_KEY)); } catch {} }
+  const j = (a && b) ? (a.ts >= b.ts ? a : b) : (a || b); // 新しい方を採用
+  if (!j) return false;
+  applyAutosave(j);
+  return true;
 }
 function clearAll(){
   if (!window.confirm('現在の内容(機器・接続)をすべてクリアします。よろしいですか？')) return;
@@ -3105,7 +3155,8 @@ function clearAll(){
   state.selectedDevice = null; state.selectedNote = null; state.sel = [];
   editingLink = null;
   if (_ls){ try { localStorage.removeItem(AS_KEY); } catch {} }
-  const s = $('#asStatus'); if (s) s.textContent = '';
+  idbDel(AS_KEY).catch(() => {});
+  setAsStatus(true, '');
   toast('クリアしました');
   renderAll();
 }
@@ -3411,11 +3462,14 @@ $('#canvasHolder').addEventListener('wheel', e => {
   zoomBy(e.deltaY < 0 ? 1.15 : 1/1.15, e.clientX - r.left, e.clientY - r.top);
 }, { passive: false });
 
-tryRestoreAutosave();
-updateViewBar();
-renderAll();
-commitHistory(); // 初期状態を履歴に登録
-updateUndoButtons();
+(async () => {
+  try { await tryRestoreAutosave(); } catch {}
+  _asReady = true;
+  updateViewBar();
+  renderAll();
+  commitHistory(); // 初期状態を履歴に登録
+  updateUndoButtons();
+})();
 
 </script>
 </body>
