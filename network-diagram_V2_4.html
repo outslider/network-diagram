@@ -2330,7 +2330,68 @@ function renderSideDevices(body){
 
 // 未解決descriptionパネルの絞り込み状態(再描画しても保持)
 const UNRES_PAGE = 30;
-const unresUi = { q: '', onlyCand: false, limit: UNRES_PAGE };
+const unresUi = { q: '', onlyCand: false, limit: UNRES_PAGE, open: null };
+// 未解決descriptionの行から、任意の機器・ポートを接続先として選んで接続する
+function unresTargetPicker(r){
+  const wrap = el('div', { style: 'margin-top:6px;padding:6px;border:1px solid var(--line);border-radius:5px' });
+  const others = state.devices.filter(d => d.id !== r.dev.id)
+    .sort((a, b) => a.hostname.localeCompare(b.hostname, undefined, { numeric: true }));
+  const used = new Set();
+  state.links.forEach(l => { used.add(l.a.dev + '|' + l.a.port); used.add(l.b.dev + '|' + l.b.port); });
+  const q = el('input', { type: 'search', placeholder: '接続先の機器名で絞り込み', style: 'width:100%;margin-bottom:4px' });
+  const devSel = el('select', { size: 6, style: 'width:100%;margin-bottom:4px' });
+  const portSel = el('select', { style: 'width:100%;margin-bottom:4px' });
+  const go = el('button', { class: 'btn', style: 'padding:2px 12px;font-size:11px' }, 'この機器・ポートで接続');
+  const fillPorts = () => {
+    portSel.textContent = '';
+    const nb = devById(devSel.value);
+    if (!nb){ go.disabled = true; return; }
+    const ports = Object.keys(nb.interfaces).filter(p => nb.custom || isPhysicalIf(p))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    // descの記載から相手ポートを推測して初期選択
+    let guess = null;
+    if (!nb.custom){
+      const w = r.desc.split(/[^A-Za-z0-9_-]+/).find(x => x.toLowerCase() === nb.hostname.toLowerCase() || editDist(x, nb.hostname, 2) <= 2);
+      const after = w ? r.desc.slice(r.desc.indexOf(w) + w.length) : r.desc;
+      guess = remotePortFromDesc(nb, r.desc, after, r.port);
+    }
+    if (!ports.length) portSel.append(el('option', { value: '' }, '(ポートなし)'));
+    for (const p of ports){
+      const inUse = used.has(nb.id + '|' + p);
+      portSel.append(el('option', { value: p, ...(p === guess ? { selected: '' } : {}) }, shortIf(p) + (inUse ? '(使用中)' : '')));
+    }
+    go.disabled = !ports.length;
+  };
+  const fillDevs = () => {
+    const terms = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const cur = devSel.value;
+    devSel.textContent = '';
+    const hits = others.filter(d => terms.every(t => d.hostname.toLowerCase().includes(t)));
+    for (const d of hits) devSel.append(el('option', { value: d.id }, d.hostname + (d.custom ? '(手動)' : '')));
+    if (hits.some(d => d.id === cur)) devSel.value = cur;
+    else if (hits.length) devSel.value = hits[0].id;
+    fillPorts();
+  };
+  q.oninput = fillDevs;
+  devSel.onchange = fillPorts;
+  go.onclick = () => {
+    const nb = devById(devSel.value), port = portSel.value;
+    if (!nb || !port) return toast('接続先の機器とポートを選んでください');
+    const a = { dev: r.dev.id, port: r.port }, b = { dev: nb.id, port };
+    if (linkExists(a, b)) return toast('既に接続があります');
+    state.links.push({ id: uid(), a, b, media: decideMedia(a, b), source: 'manual' });
+    unresUi.open = null;
+    toast(`接続しました: ${r.dev.hostname} ${shortIf(r.port)} ↔ ${nb.hostname} ${shortIf(port)}`);
+    renderAll();
+  };
+  wrap.append(el('div', { style: 'font-size:10.5px;color:var(--txt-dim);margin-bottom:4px' },
+    `${r.dev.hostname} ${shortIf(r.port)} の接続先`), q, devSel, portSel, go);
+  if (r.cand) q.value = r.cand.hostname;
+  fillDevs();
+  if (!devSel.options.length){ q.value = ''; fillDevs(); }
+  setTimeout(() => q.focus(), 0);
+  return wrap;
+}
 function renderSideLinks(body){
   body.append(el('h3', {}, 'CDPネイバー貼り付け(show cdp neighbors detail)'));
   const sel = el('select', { style: 'width:100%;margin-bottom:6px' },
@@ -2390,6 +2451,12 @@ function renderSideLinks(body){
           } }, 'この候補で接続'));
           box.append(row);
         }
+        const key = r.dev.id + '|' + r.port;
+        box.append(el('div', { style: 'margin-top:4px' },
+          el('button', { class: 'btn ghost', style: 'padding:2px 10px;font-size:11px', onclick: () => {
+            unresUi.open = unresUi.open === key ? null : key; drawUnres();
+          } }, unresUi.open === key ? '閉じる' : '接続先を指定')));
+        if (unresUi.open === key) box.append(unresTargetPicker(r));
         list.append(box);
       }
       if (hits.length > unresUi.limit){
