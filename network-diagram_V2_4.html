@@ -601,6 +601,39 @@ function resolveRemotePort(nb, rport){
   });
   return cands.length === 1 ? cands[0] : null;
 }
+// 種別なしのポート表記(例: "port1/0/5" "Port 5" "# 1/0/5")
+const GENERIC_PORT_RE = /\b(?:port|prt)\s*[-_:#.]?\s*(\d+(?:\/\d+)*)\b/i;
+const BARE_PORT_RE = /^[\s#:*>\-_()\[\]]*(\d+(?:\/\d+)+)\b/;
+// 種別なしの番号を相手の実在物理ポートへ対応付ける。曖昧ならローカル側と同じ種別を優先。一意でなければ null
+function resolveGenericPort(nb, nums, localPort){
+  const lt = (String(localPort).match(/^([A-Za-z-]+)/) || [])[1];
+  const ifs = Object.keys(nb.interfaces).filter(isPhysicalIf);
+  if (!ifs.length) return lt ? lt + nums : null;
+  const split = p => { const m = p.match(/^([A-Za-z-]+)([\d/.:]+)$/); return m ? [m[1], m[2]] : [null, null]; };
+  const pick = arr => {
+    if (arr.length === 1) return arr[0];
+    const same = arr.filter(p => split(p)[0] === lt);
+    return same.length === 1 ? same[0] : null;
+  };
+  const exact = ifs.filter(p => split(p)[1] === nums);
+  if (exact.length) return pick(exact);
+  return pick(ifs.filter(p => (split(p)[1] || '').endsWith('/' + nums)));
+}
+// descから相手(ネットワーク機器)のポートを求める。見つからなければ null
+function remotePortFromDesc(nb, desc, after, localPort){
+  const typed = tm => {
+    let rp = canonIf(tm[1] + tm[2]);
+    if (!rp || !isPhysicalIf(rp)) return null;
+    if (Object.keys(nb.interfaces).length) rp = resolveRemotePort(nb, rp); // 実在ポートへ正規化(0/27→1/0/27等)
+    return rp;
+  };
+  let tm = after.match(IF_TOKEN_RE);
+  if (tm) return typed(tm);
+  const gm = after.match(GENERIC_PORT_RE) || after.match(BARE_PORT_RE);
+  if (gm) return resolveGenericPort(nb, gm[1], localPort);
+  tm = desc.match(IF_TOKEN_RE);
+  return tm ? typed(tm) : null;
+}
 function inferLinksFromDescriptions(){
   let count = 0;
   const byLen = [...state.devices].sort((a, b) => b.hostname.length - a.hostname.length);
@@ -629,14 +662,8 @@ function inferLinksFromDescriptions(){
         if (!rport && pnames.length === 1) rport = pnames[0];
         if (!rport) continue;
       } else {
-        const tm = after.match(IF_TOKEN_RE) || desc.match(IF_TOKEN_RE);
-        if (!tm) continue;
-        rport = canonIf(tm[1] + tm[2]);
-        if (!rport || !isPhysicalIf(rport)) continue;
-        if (Object.keys(nb.interfaces).length){
-          rport = resolveRemotePort(nb, rport); // 実在ポートへ正規化(0/27→1/0/27等)
-          if (!rport) continue;
-        }
+        rport = remotePortFromDesc(nb, desc, after, port);
+        if (!rport) continue;
       }
       const a = { dev: dev.id, port }, b = { dev: nb.id, port: rport };
       // 相互参照スコア: 相手ポートのdescがこちらを指し返していれば強い(=2)
@@ -741,8 +768,9 @@ function unresolvedDescs(){
       if (!isPhysicalIf(port) || !it.desc || it.shutdown) continue;
       if (linked.has(dev.id + '|' + port)) continue;
       const tm = it.desc.match(IF_TOKEN_RE);
-      if (!tm) continue; // ネイバー参照の形をしていないdescは対象外
-      const rport = canonIf(tm[1] + tm[2]);
+      const gm = !tm && it.desc.match(GENERIC_PORT_RE);
+      if (!tm && !gm) continue; // ネイバー参照の形をしていないdescは対象外
+      let rport = tm ? canonIf(tm[1] + tm[2]) : null;
       // 完全一致で機器が見つかるか
       let cand = state.devices.find(d => d.id !== dev.id &&
         new RegExp(d.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(it.desc));
@@ -758,6 +786,12 @@ function unresolvedDescs(){
           }
         }
         cand = best; dist = best ? bestD : null;
+      }
+      if (cand && !cand.custom){ // 相手の実在ポートへ正規化(種別なし表記も含む)
+        const w = it.desc.split(/[^A-Za-z0-9_-]+/).find(x => x.toLowerCase() === cand.hostname.toLowerCase() || editDist(x, cand.hostname, 2) <= 2);
+        const idx = w ? it.desc.indexOf(w) + w.length : 0;
+        const rp = remotePortFromDesc(cand, it.desc, it.desc.slice(idx), port);
+        if (rp) rport = rp;
       }
       rows.push({ dev, port, desc: it.desc, cand, dist, rport });
     }
