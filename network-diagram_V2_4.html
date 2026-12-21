@@ -47,7 +47,7 @@
   textarea{width:100%;background:#0F1823;color:#CDE3F5;border:1px solid var(--line);border-radius:6px;
     font-family:var(--mono);font-size:11px;padding:8px;resize:vertical;line-height:1.5}
   textarea:focus,select:focus,input:focus{outline:1.5px solid var(--accent)}
-  select,input[type=text]{background:#0F1823;color:var(--txt);border:1px solid var(--line);
+  select,input[type=text],input[type=search]{background:#0F1823;color:var(--txt);border:1px solid var(--line);
     border-radius:5px;padding:5px 6px;font-size:12px;max-width:100%}
   label{color:var(--txt-dim)}
 
@@ -2328,6 +2328,9 @@ function renderSideDevices(body){
     body.append(el('div', { class: 'hint' }, 'まだ機器がありません。上にコンフィグを貼り付けるか「サンプル読込」を押してください。'));
 }
 
+// 未解決descriptionパネルの絞り込み状態(再描画しても保持)
+const UNRES_PAGE = 30;
+const unresUi = { q: '', onlyCand: false, limit: UNRES_PAGE };
 function renderSideLinks(body){
   body.append(el('h3', {}, 'CDPネイバー貼り付け(show cdp neighbors detail)'));
   const sel = el('select', { style: 'width:100%;margin-bottom:6px' },
@@ -2344,31 +2347,66 @@ function renderSideLinks(body){
   if (unres.length){
     body.append(el('h3', {}, `未解決のdescription(${unres.length}件)`));
     body.append(el('div', { style: 'font-size:10.5px;color:var(--txt-dim);margin-bottom:6px' },
-      '接続先らしき記載があるのに機器と一致しなかったポートです。誤記の可能性があります。'));
-    const shown = unres.slice(0, 30);
-    for (const r of shown){
-      const box = el('div', { class: 'dev-card', style: 'cursor:default' });
-      box.append(el('div', { style: 'font-family:var(--mono);font-size:11px;font-weight:700' },
-        `${r.dev.hostname} ${shortIf(r.port)}`));
-      box.append(el('div', { style: 'font-size:10.5px;color:var(--txt-dim);word-break:break-all' },
-        'desc: ' + clipUnits(r.desc, 52)));
-      if (r.cand && r.rport){
-        const row = el('div', { style: 'margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap' });
-        row.append(el('span', { style: 'font-size:10.5px;color:#F3E4BE' },
-          (r.dist === 0 ? '候補: ' : `類似候補(誤記?): `) + r.cand.hostname + ' ' + shortIf(r.rport)));
-        row.append(el('button', { class: 'btn ghost', style: 'padding:2px 10px;font-size:11px', onclick: () => {
-          const a = { dev: r.dev.id, port: r.port }, b = { dev: r.cand.id, port: r.rport };
-          if (linkExists(a, b)) return toast('既に接続があります');
-          state.links.push({ id: uid(), a, b, media: decideMedia(a, b), source: 'desc' });
-          toast(`接続しました: ${r.dev.hostname} ${shortIf(r.port)} ↔ ${r.cand.hostname} ${shortIf(r.rport)}`);
-          renderAll();
-        } }, 'この候補で接続'));
-        box.append(row);
+      '接続先らしき記載があるのに機器と一致しなかったポートです。誤記の可能性があります。機器名・ポート・descriptionで絞り込めます。'));
+    // 候補ありを先頭に(完全一致 → 類似 → 候補なし)
+    const rank = r => (r.cand && r.rport) ? (r.dist === 0 ? 0 : 1) : 2;
+    unres.sort((x, y) => rank(x) - rank(y));
+    const q = el('input', { type: 'search', placeholder: '絞り込み(例: 3850-07 / Gi1/0/44 / DMZ)',
+      style: 'width:100%;margin-bottom:4px', value: unresUi.q });
+    const onlyCand = el('input', { type: 'checkbox', ...(unresUi.onlyCand ? { checked: '' } : {}) });
+    const count = el('span', { style: 'font-size:10.5px;color:var(--txt-dim);margin-left:auto' });
+    body.append(q, el('div', { style: 'display:flex;align-items:center;gap:4px;font-size:11px;margin-bottom:6px' },
+      el('label', { style: 'display:flex;align-items:center;gap:4px;cursor:pointer' }, onlyCand, '接続候補があるものだけ'), count));
+    const list = el('div');
+    body.append(list);
+    const norm = t => String(t).toLowerCase();
+    const drawUnres = () => {
+      const terms = norm(unresUi.q).split(/\s+/).filter(Boolean);
+      const hits = unres.filter(r => {
+        if (unresUi.onlyCand && !(r.cand && r.rport)) return false;
+        if (!terms.length) return true;
+        const hay = norm([r.dev.hostname, r.port, shortIf(r.port), r.desc,
+          r.cand ? r.cand.hostname : '', r.rport || '', r.rport ? shortIf(r.rport) : ''].join(' '));
+        return terms.every(t => hay.includes(t));
+      });
+      count.textContent = `${hits.length} / ${unres.length} 件`;
+      list.textContent = '';
+      for (const r of hits.slice(0, unresUi.limit)){
+        const box = el('div', { class: 'dev-card', style: 'cursor:default' });
+        box.append(el('div', { style: 'font-family:var(--mono);font-size:11px;font-weight:700' },
+          `${r.dev.hostname} ${shortIf(r.port)}`));
+        box.append(el('div', { style: 'font-size:10.5px;color:var(--txt-dim);word-break:break-all' },
+          'desc: ' + clipUnits(r.desc, 52)));
+        if (r.cand && r.rport){
+          const row = el('div', { style: 'margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap' });
+          row.append(el('span', { style: 'font-size:10.5px;color:#F3E4BE' },
+            (r.dist === 0 ? '候補: ' : `類似候補(誤記?): `) + r.cand.hostname + ' ' + shortIf(r.rport)));
+          row.append(el('button', { class: 'btn ghost', style: 'padding:2px 10px;font-size:11px', onclick: () => {
+            const a = { dev: r.dev.id, port: r.port }, b = { dev: r.cand.id, port: r.rport };
+            if (linkExists(a, b)) return toast('既に接続があります');
+            state.links.push({ id: uid(), a, b, media: decideMedia(a, b), source: 'desc' });
+            toast(`接続しました: ${r.dev.hostname} ${shortIf(r.port)} ↔ ${r.cand.hostname} ${shortIf(r.rport)}`);
+            renderAll();
+          } }, 'この候補で接続'));
+          box.append(row);
+        }
+        list.append(box);
       }
-      body.append(box);
-    }
-    if (unres.length > 30)
-      body.append(el('div', { class: 'hint', style: 'margin-bottom:8px' }, `他 ${unres.length - 30} 件`));
+      if (hits.length > unresUi.limit){
+        const rest = hits.length - unresUi.limit;
+        list.append(el('div', { style: 'display:flex;gap:6px;align-items:center;margin:4px 0 8px' },
+          el('span', { class: 'hint', style: 'margin:0' }, `他 ${rest} 件`),
+          el('button', { class: 'btn ghost', style: 'padding:2px 10px;font-size:11px',
+            onclick: () => { unresUi.limit += 50; drawUnres(); } }, 'さらに50件表示'),
+          el('button', { class: 'btn ghost', style: 'padding:2px 10px;font-size:11px',
+            onclick: () => { unresUi.limit = Infinity; drawUnres(); } }, 'すべて表示')));
+      } else if (!hits.length){
+        list.append(el('div', { class: 'hint', style: 'margin-bottom:8px' }, '該当なし'));
+      }
+    };
+    q.oninput = () => { unresUi.q = q.value; unresUi.limit = UNRES_PAGE; drawUnres(); };
+    onlyCand.onchange = () => { unresUi.onlyCand = onlyCand.checked; unresUi.limit = UNRES_PAGE; drawUnres(); };
+    drawUnres();
   }
 
   body.append(el('h3', {}, `接続一覧(${state.links.length}本)`));
